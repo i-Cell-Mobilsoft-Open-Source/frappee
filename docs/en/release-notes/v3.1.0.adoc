@@ -1,0 +1,9 @@
+= v3.1.0
+
+.Changes compared to the previous version
+
+* `HibernateBatchService` now uses statement cache for native inserts and updates
+
+== Migration
+
+The changes do not result in any migration work, it is backwards compatible.

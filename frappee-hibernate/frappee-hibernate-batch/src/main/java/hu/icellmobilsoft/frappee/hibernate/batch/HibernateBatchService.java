@@ -46,6 +46,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.TimeZone;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.stream.Collectors;
 
 import jakarta.persistence.EntityManager;
@@ -94,6 +95,8 @@ import hu.icellmobilsoft.frappee.jpa.batch.enums.Status;
  * @since 1.0.0
  */
 public class HibernateBatchService implements IJpaBatchService {
+    private static final Map<Class<?>, String> INSERT_CACHE = new ConcurrentHashMap<>();
+    private static final Map<Class<?>, String> UPDATE_CACHE = new ConcurrentHashMap<>();
 
     /** Constant <code>BATCH_SIZE=100</code> */
     public static final int BATCH_SIZE = 100;
@@ -269,20 +272,21 @@ public class HibernateBatchService implements IJpaBatchService {
             MappingMetamodelImplementor metamodel = sfi.getMappingMetamodel();
             SingleTableEntityPersister persister = (SingleTableEntityPersister) metamodel.getEntityDescriptor(clazz);
 
-            String[] entityFieldNames = getEntityFieldNamesForUpdate(persister);
+            String sql = UPDATE_CACHE.computeIfAbsent(clazz, key -> {
+                Update update = new Update(sfi).setTableName(persister.getTableName());
+                update.addRestriction(persister.getIdentifierColumnNames());
+                update.addRestriction(persister.getVersionColumnName());
 
-            Update update = new Update(sfi);
-            update.setTableName(persister.getTableName());
-            update.addRestriction(persister.getIdentifierColumnNames());
-            update.addRestriction(persister.getVersionColumnName());
-            for (String name : entityFieldNames) {
-                update.addAssignments(persister.getPropertyColumnNames(name));
-            }
-            // where column automatan belekerul
+                String[] entityFieldNames = getEntityFieldNamesForUpdate(persister);
+                for (String name : entityFieldNames) {
+                    update.addAssignments(persister.getPropertyColumnNames(name));
+                }
+                // where column automatan belekerul
+
+                return update.toStatementString() + StringUtils.defaultString(getSqlPostfix());
+            });
 
             dbTimeZone = sfi.getSessionFactoryOptions().getJdbcTimeZone();
-
-            String sql = update.toStatementString() + StringUtils.defaultString(getSqlPostfix());
 
             LOGGER.debug("Running update:\n[{0}]", sql);
 
@@ -298,7 +302,7 @@ public class HibernateBatchService implements IJpaBatchService {
                         handleUpdateAudit(entity);
 
                         // klasszikus parameter betoltesek: ps.setLong(1, entity.getVersion() + 1);
-                        setParametersForUpdate(ps, persister, entity, entityFieldNames);
+                        setParametersForUpdate(ps, persister, entity);
                         ps.addBatch();
 
                         // ezt az entitast ki kell szedni az entityManagerbol,
@@ -390,22 +394,23 @@ public class HibernateBatchService implements IJpaBatchService {
 
             MappingMetamodelImplementor metamodel = sfi.getMappingMetamodel();
             SingleTableEntityPersister persister = (SingleTableEntityPersister) metamodel.getEntityDescriptor(clazz);
-            String[] entityFieldNames = getEntityFieldNamesForInsert(persister);
 
-            Insert insert = new Insert(sfi);
-            insert.setTableName(persister.getTableName());
-            // id oszlopok
-            for (String idColumnName : persister.getIdentifierColumnNames()) {
-                insert.addColumn(idColumnName);
-            }
-            // tobbi oszlop
-            for (String name : entityFieldNames) {
-                insert.addColumns(persister.getPropertyColumnNames(name));
-            }
+            String sql = INSERT_CACHE.computeIfAbsent(clazz, key -> {
+                Insert insert = new Insert(sfi).setTableName(persister.getTableName());
+                // id oszlopok
+                for (String idColumnName : persister.getIdentifierColumnNames()) {
+                    insert.addColumn(idColumnName);
+                }
+                // tobbi oszlop
+                String[] entityFieldNames = getEntityFieldNamesForInsert(persister);
+                for (String name : entityFieldNames) {
+                    insert.addColumns(persister.getPropertyColumnNames(name));
+                }
+
+                return insert.toStatementString() + StringUtils.defaultString(getSqlPostfix());
+            });
 
             dbTimeZone = sfi.getSessionFactoryOptions().getJdbcTimeZone();
-
-            String sql = insert.toStatementString() + StringUtils.defaultString(getSqlPostfix());
             LOGGER.debug("Running insert:\n[{0}]", sql);
             session.doWork(connection -> {
                 try (PreparedStatement ps = connection.prepareStatement(sql)) {
@@ -419,7 +424,7 @@ public class HibernateBatchService implements IJpaBatchService {
                         handleInsertAudit(entity);
 
                         // klasszikus parameter betoltesek: ps.setLong(1, entity.getVersion() + 1);
-                        setParametersForInsert(ps, persister, entity, entityFieldNames);
+                        setParametersForInsert(ps, persister, entity);
                         ps.addBatch();
 
                         // mivel {batchSize} csomagokban hajtjuk vegre a muveletet, meg kell jelolnunk azokat az entitasokat amiken vegigmegyunk
@@ -502,8 +507,8 @@ public class HibernateBatchService implements IJpaBatchService {
             em.joinTransaction();
 
             Session session = em.unwrap(Session.class);
-            SessionFactoryImplementor sfi = (SessionFactoryImplementor) session.getSessionFactory();
 
+            SessionFactoryImplementor sfi = (SessionFactoryImplementor) session.getSessionFactory();
             MappingMetamodelImplementor metamodel = sfi.getMappingMetamodel();
             SingleTableEntityPersister persister = (SingleTableEntityPersister) metamodel.getEntityDescriptor(clazz);
 
@@ -567,12 +572,10 @@ public class HibernateBatchService implements IJpaBatchService {
      *            - persister
      * @param entity
      *            - modositani kivant entitas
-     * @param entityFieldNames
-     *            - entitas field nevek tomb
      * @throws SQLException
      *             exception
      */
-    protected <E> void setParametersForUpdate(PreparedStatement ps, SingleTableEntityPersister persister, E entity, String[] entityFieldNames)
+    protected <E> void setParametersForUpdate(PreparedStatement ps, SingleTableEntityPersister persister, E entity)
             throws SQLException {
         int i = 1;
 
@@ -581,13 +584,15 @@ public class HibernateBatchService implements IJpaBatchService {
         Object newVersion = persister.getVersionJavaType().next(oldVersion, null, null, null, null);
         persister.setPropertyValue(entity, persister.getVersionPropertyIndex(), newVersion);
 
-        for (String name : entityFieldNames) {
-            int index = persister.getPropertyIndex(name);
-            Object value = persister.getPropertyValue(entity, index);
-            Type type = persister.getPropertyType(name);
-            setPsObject(ps, i, type, value);
-            i++;
+        for (int j = 0; j < persister.getPropertyUpdateability().length; j++) {
+            if (persister.getPropertyUpdateability()[j]) {
+                Object value = persister.getPropertyValue(entity, j);
+                Type type = persister.getPropertyTypes()[j];
+                setPsObject(ps, i, type, value);
+                i++;
+            }
         }
+
         // where
         Object entityId = persister.getIdentifier(entity, (SharedSessionContractImplementor) null);
         for (TypedValue idPart : getIdParts(persister, entityId)) {
@@ -608,12 +613,10 @@ public class HibernateBatchService implements IJpaBatchService {
      *            - persister
      * @param entity
      *            - beszurni kivant entitas
-     * @param entityFieldNames
-     *            - entitas field nevek tomb
      * @throws SQLException
      *             exception
      */
-    protected <E> void setParametersForInsert(PreparedStatement ps, SingleTableEntityPersister persister, E entity, String[] entityFieldNames)
+    protected <E> void setParametersForInsert(PreparedStatement ps, SingleTableEntityPersister persister, E entity)
             throws SQLException {
         int i = 1;
 
@@ -635,12 +638,13 @@ public class HibernateBatchService implements IJpaBatchService {
         Object version = persister.getVersionJavaType().seed(null, null, null, null);
         persister.setPropertyValue(entity, persister.getVersionPropertyIndex(), version);
 
-        for (String name : entityFieldNames) {
-            int index = persister.getPropertyIndex(name);
-            Object value = persister.getPropertyValue(entity, index);
-            Type type = persister.getPropertyType(name);
-            setPsObject(ps, i, type, value);
-            i++;
+        for (int j = 0; j < persister.getPropertyInsertability().length; j++) {
+            if (persister.getPropertyInsertability()[j]) {
+                Object value = persister.getPropertyValue(entity, j);
+                Type type = persister.getPropertyTypes()[j];
+                setPsObject(ps, i, type, value);
+                i++;
+            }
         }
     }
 

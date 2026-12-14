@@ -1,0 +1,8 @@
+= v3.1.0
+
+.Változások az előző verzióhoz képest
+* `HibernateBatchService` statement cache-t használ a native insert-ekhez és update-ekhez
+
+== Migráció
+
+A változtatások nem eredményeznek átállási munkálatokat, visszafelé kompatibilis.
